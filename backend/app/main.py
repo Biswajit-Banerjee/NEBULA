@@ -40,10 +40,23 @@ app.add_middleware(
 # Initialize viewer
 viewer = MetabolicViewer()
 
+# Add healthcheck endpoint
 @app.get("/api/health")
 async def health_check():
     """Health check endpoint"""
-    return {"status": "healthy"}
+    return JSONResponse(
+        content = {
+            "status": "ok",
+            "timestamp": datetime.now(timezone.utc).isoformat()
+        },
+        headers = {
+            "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
+            "Surrogate-Control": "no-store",
+            "Pragma": "no-cache",
+            "Expires": "0"
+        },
+        status_code=200
+    )
 
 # ── KEGG global map layout (parsed once, cached) ──
 _kegg_layout_cache = None
