@@ -17,7 +17,7 @@ backend:
     commands:
       start: "PYTHONPATH=/app python -m uvicorn app.main:app --host 0.0.0.0 --port $PORT"
 
-  disk: 512
+  disk: 2560
 
 frontend:
   type: "nodejs:22"
@@ -42,4 +42,4 @@ frontend:
         allow: true
         passthru: "/index.html"
 
-  disk: 512
+  disk: 2560
