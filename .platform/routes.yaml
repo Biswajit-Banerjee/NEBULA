@@ -1,7 +1,11 @@
 "https://{default}/":
   type: upstream
   upstream: "frontend:http"
+  cache:
+    enabled: false # Disable HTTP Cache for go-live
 
 "https://{default}/api":
   type: upstream
   upstream: "backend:http"
+  cache:
+    enabled: false # Disable HTTP Cache for go-live
