@@ -1,6 +1,7 @@
 import React, {
   useRef,
   useEffect,
+  useMemo,
   useImperativeHandle,
   forwardRef,
   useState,
@@ -10,7 +11,7 @@ import React, {
 import * as d3 from "d3";
 import SmilesDrawer from "smiles-drawer";
 import { getApiUrl } from '../../config/api';
-import { processData, applyHierarchicalLayout, SUB_COL_GAP, GEN_GAP, ROW_SPACING } from "./utils/graphProcessing";
+import { processData, computeCanonicalBands, applyHierarchicalLayout, SUB_COL_GAP, GEN_GAP, ROW_SPACING } from "./utils/graphProcessing";
 import { getSchemeColor, getTypeColor } from "./utils/colorSchemes";
 import { safeId, normalizeColor } from "./utils/svgLayout";
 import { ThemeContext } from "../ThemeProvider/ThemeProvider";
@@ -144,7 +145,7 @@ const GraphRendererCanvas = forwardRef(
       spacingScale = 1.0,
       nodeScale = 1.0,
       fontScale = 1.0,
-      nodeAvoidance = false,
+      nodeAvoidance = true,
       colorMode = 'generation',
       colorScheme = 'viridis',
       customPalette = null,
@@ -200,7 +201,6 @@ const GraphRendererCanvas = forwardRef(
     const prevDataRef = useRef(null);    // track data identity for auto-fit
     const prevSearchIdRef = useRef('');  // content-based search identity (C compounds)
     const prevSpacingRef = useRef(spacingScale); // track spacing for bidirectional spread
-    const prevGenKeyRef = useRef('');  // track visible generation set for gap detection
     const annotationsRef = useRef([]);     // Non-text annotations (lines) imported from SVG
     const textItemsRef = useRef([]);       // The sole source of truth for editable canvas text
     const textLayoutRef = useRef(new Map());
@@ -273,7 +273,7 @@ const GraphRendererCanvas = forwardRef(
         else if (type === 'rot90cw')  { n.x = cx + dy; n.y = cy - dx; }
         else if (type === 'rot90ccw') { n.x = cx - dy; n.y = cy + dx; }
         else if (type === 'rot180')   { n.x = cx - dx; n.y = cy - dy; }
-        positionCacheRef.current[n.id] = { x: n.x, y: n.y };
+        positionCacheRef.current[n.id] = { x: n.x, y: n.y, subCol: n._subCol, spacingScale: prevSpacingRef.current, manual: true };
       });
       drawRef.current?.(nodesRef.current);
       setCtxMenu(null);
@@ -305,7 +305,10 @@ const GraphRendererCanvas = forwardRef(
           offset: item.offset ? { ...item.offset } : null,
         })),
       };
-      nodesRef.current.forEach(n => { snap.positions[n.id] = { x: n.x, y: n.y }; });
+      nodesRef.current.forEach(n => {
+        const cached = positionCacheRef.current[n.id];
+        snap.positions[n.id] = { x: n.x, y: n.y, subCol: n._subCol, spacingScale: cached?.spacingScale, manual: Boolean(cached?.manual) };
+      });
       undoStackRef.current.push(snap);
       if (undoStackRef.current.length > 50) undoStackRef.current.shift();
       redoStackRef.current = [];
@@ -315,7 +318,11 @@ const GraphRendererCanvas = forwardRef(
       if (!snap) return;
       nodesRef.current.forEach(n => {
         const p = snap.positions[n.id];
-        if (p) { n.x = p.x; n.y = p.y; positionCacheRef.current[n.id] = { x: p.x, y: p.y }; }
+        if (p) {
+          n.x = p.x;
+          n.y = p.y;
+          positionCacheRef.current[n.id] = { x: p.x, y: p.y, subCol: p.subCol ?? n._subCol, spacingScale: p.spacingScale, manual: Boolean(p.manual) };
+        }
       });
       nodeColorsRef.current = new Map(snap.nodeColors);
       nodeOpacityRef.current = new Map(snap.nodeOpacities);
@@ -342,7 +349,10 @@ const GraphRendererCanvas = forwardRef(
           offset: item.offset ? { ...item.offset } : null,
         })),
       };
-      nodesRef.current.forEach(n => { currentSnap.positions[n.id] = { x: n.x, y: n.y }; });
+      nodesRef.current.forEach(n => {
+        const cached = positionCacheRef.current[n.id];
+        currentSnap.positions[n.id] = { x: n.x, y: n.y, subCol: n._subCol, spacingScale: cached?.spacingScale, manual: Boolean(cached?.manual) };
+      });
       redoStackRef.current.push(currentSnap);
       restoreSnapshot(undoStackRef.current.pop());
     }, [restoreSnapshot]);
@@ -360,7 +370,10 @@ const GraphRendererCanvas = forwardRef(
           offset: item.offset ? { ...item.offset } : null,
         })),
       };
-      nodesRef.current.forEach(n => { currentSnap.positions[n.id] = { x: n.x, y: n.y }; });
+      nodesRef.current.forEach(n => {
+        const cached = positionCacheRef.current[n.id];
+        currentSnap.positions[n.id] = { x: n.x, y: n.y, subCol: n._subCol, spacingScale: cached?.spacingScale, manual: Boolean(cached?.manual) };
+      });
       undoStackRef.current.push(currentSnap);
       restoreSnapshot(redoStackRef.current.pop());
     }, [restoreSnapshot]);
@@ -405,7 +418,7 @@ const GraphRendererCanvas = forwardRef(
         }
       }
 
-      sel.forEach(n => { positionCacheRef.current[n.id] = { x: n.x, y: n.y }; });
+      sel.forEach(n => { positionCacheRef.current[n.id] = { x: n.x, y: n.y, subCol: n._subCol, spacingScale: prevSpacingRef.current, manual: true }; });
       drawRef.current?.(nodesRef.current);
       setCtxMenu(null);
     }, [takeSnapshot]);
@@ -497,6 +510,8 @@ const GraphRendererCanvas = forwardRef(
     /* ------------------------------------------------------------------ */
     /* Build/Update graph when raw data or generation changes              */
     /* ------------------------------------------------------------------ */
+    const canonicalBands = useMemo(() => computeCanonicalBands(data), [data]);
+
     useEffect(() => {
       if (!Array.isArray(data)) return;
       const processed = processData(data, currentGeneration, minVisibleGeneration);
@@ -1222,7 +1237,12 @@ const GraphRendererCanvas = forwardRef(
     }, [draw]);
 
     useEffect(() => {
-      if (!graph.nodes.length) return;
+      if (!graph.nodes.length) {
+        nodesRef.current = [];
+        genMapRef.current = [];
+        drawRef.current?.([]);
+        return;
+      }
 
       const centerY = (typeof height === "string" ? parseInt(height) : height) / 2;
 
@@ -1258,36 +1278,22 @@ const GraphRendererCanvas = forwardRef(
       }
       prevDataRef.current = data;
 
-      // Snapshot current positions into the persistent cache
+      // Snapshot current positions into the persistent cache (preserving subCol/manual metadata)
       nodesRef.current.forEach((n) => {
-        positionCacheRef.current[n.id] = { x: n.x, y: n.y };
+        const prev = positionCacheRef.current[n.id];
+        positionCacheRef.current[n.id] = {
+          x: n.x,
+          y: n.y,
+          subCol: prev?.subCol ?? n._subCol,
+          spacingScale: prev?.spacingScale ?? prevSpacingRef.current,
+          manual: Boolean(prev?.manual),
+        };
       });
 
-      // Save pre-layout positions so we can restore them for re-filters
-      // (prevents collision resolution from pushing existing nodes around)
-      const preLayoutPositions = isNewSearch ? null : { ...positionCacheRef.current };
-
-      // Track spacing changes — new spacing applies to freshly placed nodes only.
       prevSpacingRef.current = spacingScale;
 
-      // Detect generation set changes — when generations are added/removed,
-      // clear cached X so nodes reposition to close gaps (Y stays sticky).
-      // Cofactor toggles within the same generation set won't trigger this.
-      // BUT: if imported positions are active (SVG import), keep both X and Y
-      // so the uploaded layout is respected across generation toggles.
-      const currentGenSet = new Set(visibleNodes.map(n => n.generation ?? 0));
-      const currentGenKey = [...currentGenSet].sort((a, b) => a - b).join(',');
-      const hasImportedPositions = importedPositionsRef.current.size > 0;
-      if (prevGenKeyRef.current && prevGenKeyRef.current !== currentGenKey && !hasImportedPositions) {
-        // Generation structure changed — clear X from cache, keep Y
-        Object.keys(positionCacheRef.current).forEach(id => {
-          const cached = positionCacheRef.current[id];
-          if (cached) positionCacheRef.current[id] = { y: cached.y };
-        });
-      }
-      prevGenKeyRef.current = currentGenKey;
-
-      // Static hierarchical layout: assigns x/y directly, no physics
+      // Static hierarchical layout: assigns canonical column X from full in-memory `data`
+      // so scrubbing generation sliders or playing never collapses generations together.
       const layoutResult = applyHierarchicalLayout(
         visibleNodes,
         centerY,
@@ -1295,26 +1301,21 @@ const GraphRendererCanvas = forwardRef(
         false,
         visibleLinks,
         spacingScale,
-        importedPositionsRef.current.size > 0 ? importedPositionsRef.current : null
+        importedPositionsRef.current.size > 0 ? importedPositionsRef.current : null,
+        canonicalBands
       );
       genMapRef.current = layoutResult.genMap || [];
 
-      // For re-filters (cofactor toggle, visibility change): restore pre-layout
-      // positions for existing nodes so collision resolution doesn't push them around.
-      // Only newly appearing nodes keep their layout-computed positions.
-      if (preLayoutPositions) {
-        visibleNodes.forEach(n => {
-          const pre = preLayoutPositions[n.id];
-          if (pre && pre.x !== undefined && !isNaN(pre.x) && pre.y !== undefined && !isNaN(pre.y)) {
-            n.x = pre.x;
-            n.y = pre.y;
-          }
-        });
-      }
-
-      // Update cache with final positions
+      // Update cache with final positions and column metadata
       visibleNodes.forEach((n) => {
-        positionCacheRef.current[n.id] = { x: n.x, y: n.y };
+        const prev = positionCacheRef.current[n.id];
+        positionCacheRef.current[n.id] = {
+          x: n.x,
+          y: n.y,
+          subCol: n._subCol,
+          spacingScale,
+          manual: Boolean(prev?.manual),
+        };
       });
 
       // Store nodes for drawing and interaction
@@ -1352,7 +1353,7 @@ const GraphRendererCanvas = forwardRef(
         if (rafIdRef.current) cancelAnimationFrame(rafIdRef.current);
       };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, [graph, hiddenIds, currentGeneration, height, spacingScale, data]);
+    }, [graph, hiddenIds, currentGeneration, minVisibleGeneration, height, spacingScale, data, canonicalBands]);
 
     /* ------------------------------------------------------------------ */
     /* Canvas & Zoom                                                      */
@@ -1755,7 +1756,7 @@ const GraphRendererCanvas = forwardRef(
               node.x = Math.round(node.x / gs) * gs;
               node.y = Math.round(node.y / gs) * gs;
             }
-            positionCacheRef.current[node.id] = { x: node.x, y: node.y };
+            positionCacheRef.current[node.id] = { x: node.x, y: node.y, subCol: node._subCol, spacingScale: prevSpacingRef.current, manual: true };
           });
           multiDragRef.current = null;
           didDrag = true;
@@ -1765,21 +1766,26 @@ const GraphRendererCanvas = forwardRef(
         }
 
         if (dragging) {
-          // Only push away overlapping nodes when node avoidance is enabled
+          // Push dragged node clear of any overlapping nodes when node avoidance is enabled
           if (nodeAvoidanceRef.current) {
-            const MIN_DIST = 88;
-            for (const other of nodesRef.current) {
-              if (other === dragging) continue;
-              const dx = dragging.x - other.x;
-              const dy = dragging.y - other.y;
-              const dist = Math.sqrt(dx * dx + dy * dy);
-              if (dist < MIN_DIST && dist > 0) {
-                const push = (MIN_DIST - dist) / 2 + 1;
-                const nx = dx / dist;
-                const ny = dy / dist;
-                dragging.x += nx * push;
-                dragging.y += ny * push;
+            const MIN_DIST = 88 * Math.max(1, nodeScaleRef.current);
+            for (let pass = 0; pass < 10; pass++) {
+              let overlapped = false;
+              for (const other of nodesRef.current) {
+                if (other === dragging) continue;
+                const dx = dragging.x - other.x;
+                const dy = dragging.y - other.y;
+                const dist = Math.sqrt(dx * dx + dy * dy);
+                if (dist < MIN_DIST) {
+                  const push = (MIN_DIST - dist) + 1;
+                  const nx = dist > 1e-6 ? dx / dist : 0;
+                  const ny = dist > 1e-6 ? dy / dist : 1;
+                  dragging.x += nx * push;
+                  dragging.y += ny * push;
+                  overlapped = true;
+                }
               }
+              if (!overlapped) break;
             }
           }
           // Snap to grid if enabled
@@ -1788,7 +1794,7 @@ const GraphRendererCanvas = forwardRef(
             dragging.x = Math.round(dragging.x / gs) * gs;
             dragging.y = Math.round(dragging.y / gs) * gs;
           }
-          positionCacheRef.current[dragging.id] = { x: dragging.x, y: dragging.y };
+          positionCacheRef.current[dragging.id] = { x: dragging.x, y: dragging.y, subCol: dragging._subCol, spacingScale: prevSpacingRef.current, manual: true };
           drawRef.current?.(nodesRef.current);
           dragging = null;
           canvas.style.cursor = 'grab';
@@ -2386,11 +2392,11 @@ const GraphRendererCanvas = forwardRef(
         importedPositionsRef.current.clear();
         annotationsRef.current = [];
         const nodes = nodesRef.current;
-        // Clear existing positions so the layout function assigns fresh DAG positions
+        // Clear existing positions so the layout function assigns fresh canonical column positions
         nodes.forEach((n) => { n.x = undefined; n.y = undefined; n.fx = undefined; n.fy = undefined; });
-        const result = applyHierarchicalLayout(nodes, centerY, {}, false, graph.links, spacingScale);
+        const result = applyHierarchicalLayout(nodes, centerY, {}, false, graph.links, spacingScale, null, canonicalBands);
         genMapRef.current = result.genMap || [];
-        nodes.forEach((n) => { positionCacheRef.current[n.id] = { x: n.x, y: n.y }; });
+        nodes.forEach((n) => { positionCacheRef.current[n.id] = { x: n.x, y: n.y, subCol: n._subCol, spacingScale, manual: false }; });
         draw(nodes);
       },
       resetSpiral: () => {
@@ -2399,11 +2405,11 @@ const GraphRendererCanvas = forwardRef(
         importedPositionsRef.current.clear();
         annotationsRef.current = [];
         const nodes = nodesRef.current;
-        // Clear existing positions so the layout function assigns fresh DAG positions
+        // Clear existing positions so the layout function assigns fresh canonical column positions
         nodes.forEach((n) => { n.x = undefined; n.y = undefined; n.fx = undefined; n.fy = undefined; });
-        const result = applyHierarchicalLayout(nodes, centerY, {}, false, graph.links, spacingScale);
+        const result = applyHierarchicalLayout(nodes, centerY, {}, false, graph.links, spacingScale, null, canonicalBands);
         genMapRef.current = result.genMap || [];
-        nodes.forEach((n) => { positionCacheRef.current[n.id] = { x: n.x, y: n.y }; });
+        nodes.forEach((n) => { positionCacheRef.current[n.id] = { x: n.x, y: n.y, subCol: n._subCol, spacingScale, manual: false }; });
         draw(nodes);
       },
       /**
@@ -2431,6 +2437,7 @@ const GraphRendererCanvas = forwardRef(
             n.y = pos.y;
             n.fx = pos.x;
             n.fy = pos.y;
+            positionCacheRef.current[n.id] = { x: pos.x, y: pos.y, subCol: n._subCol, spacingScale, manual: true };
           }
         });
         // Redraw canvas with updated positions
@@ -2613,7 +2620,7 @@ const GraphRendererCanvas = forwardRef(
         }
 
         // Persist & redraw
-        visible.forEach(n => { positionCacheRef.current[n.id] = { x: n.x, y: n.y }; });
+        visible.forEach(n => { positionCacheRef.current[n.id] = { x: n.x, y: n.y, subCol: n._subCol, spacingScale, manual: true }; });
         draw(nodes);
       },
       /**
@@ -2688,7 +2695,7 @@ const GraphRendererCanvas = forwardRef(
           if (!entry) return;
           if (entry.pos) {
             n.x = entry.pos.x; n.y = entry.pos.y;
-            positionCacheRef.current[n.id] = { x: entry.pos.x, y: entry.pos.y };
+            positionCacheRef.current[n.id] = { x: entry.pos.x, y: entry.pos.y, subCol: n._subCol, spacingScale, manual: true };
           }
           // Always apply imported colors — respect whatever the user set in Illustrator
           if (entry.fill || entry.stroke) {
@@ -2758,7 +2765,7 @@ const GraphRendererCanvas = forwardRef(
               const dist = 50 + (i % 3) * 20;
               n.x = cx + Math.cos(angle) * dist;
               n.y = cy + Math.sin(angle) * dist;
-              positionCacheRef.current[n.id] = { x: n.x, y: n.y };
+              positionCacheRef.current[n.id] = { x: n.x, y: n.y, subCol: n._subCol, spacingScale, manual: true };
               placed.add(n.id);
               unmatched.splice(i, 1);
               progress = true;

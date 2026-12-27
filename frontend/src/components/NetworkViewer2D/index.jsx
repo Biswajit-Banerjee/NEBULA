@@ -332,7 +332,7 @@ const NetworkViewer2D = forwardRef(({ results, searchPairs = [], height = "600px
   const [spacingScale, setSpacingScale] = useState(1.0);
   const [nodeScale, setNodeScale] = useState(1.0);
   const [fontScale, setFontScale] = useState(1.0);
-  const [nodeAvoidance, setNodeAvoidance] = useState(false);
+  const [nodeAvoidance, setNodeAvoidance] = useState(true);
 
   // Label settings
   const [showNodeNames, setShowNodeNames] = useState(false);
@@ -468,7 +468,15 @@ const NetworkViewer2D = forwardRef(({ results, searchPairs = [], height = "600px
     stepBackward: rawStepBackward,
     transitionSpeed,
     setTransitionSpeed
-  } = useAnimation(currentGeneration, setCurrentGeneration, maxGeneration, minGeneration, populatedGens);
+  } = useAnimation(
+    currentGeneration,
+    setCurrentGeneration,
+    maxGeneration,
+    minGeneration,
+    populatedGens,
+    minVisibleGeneration,
+    setMinVisibleGeneration
+  );
 
   // Wrapped step callbacks that maintain minVisibleGeneration <= currentGeneration
   const stepBackward = React.useCallback(() => {

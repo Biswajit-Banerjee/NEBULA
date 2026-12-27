@@ -336,9 +336,44 @@ export const processData = (data, currentGen, minVisibleGen = 0) => {
   };
 
   /**
+   * Compute the canonical sorted list of populated generation bands from the
+   * full in-memory dataset `data` (ignoring timeline slider bounds).
+   * Every generation band present in `data` receives a fixed column index so
+   * scrubbing the min/max generation sliders, playing, or refreshing the layout
+   * never collapses generations into another generation's column space.
+   */
+  export const computeCanonicalBands = (data) => {
+    if (!Array.isArray(data) || data.length === 0) return [];
+    const bands = new Set();
+    data.forEach((reaction) => {
+      if (reaction.compound_generation) {
+        Object.values(reaction.compound_generation).forEach((gen) => {
+          const g = parseInt(gen, 10);
+          if (!Number.isNaN(g)) bands.add(Math.max(0, g));
+        });
+      }
+      if (reaction.equation && reaction.equation.includes("=>")) {
+        let sourceGen = 0;
+        let targetGen = 0;
+        if (reaction.transition) {
+          const match = reaction.transition.match(/(\d+)\s*->\s*(\d+)/);
+          if (match) {
+            sourceGen = parseInt(match[1], 10);
+            targetGen = parseInt(match[2], 10);
+          }
+        }
+        if (!Number.isNaN(sourceGen)) bands.add(Math.max(0, sourceGen));
+        if (!Number.isNaN(targetGen)) bands.add(Math.max(0, targetGen - 1));
+      }
+    });
+    return [...bands].sort((a, b) => a - b);
+  };
+
+  /**
    * Apply hierarchical backbone-first layout.
    *
-   * 1. Each node gets a sub-column X based on (generation, type):
+   * 1. Each node gets a sub-column X based on (generation, type) mapped through
+   *    the canonical generation bands of the full in-memory dataset:
    *    compound(g) → reaction-in(g) → ec(g) → reaction-out(g) → compound(g+1) → ...
    * 2. The longest path (backbone) is laid out along y = centerY.
    * 3. Non-backbone nodes are placed above/below the backbone,
@@ -351,33 +386,36 @@ export const processData = (data, currentGen, minVisibleGen = 0) => {
     nodesLocked = false,
     links = [],
     spacingScale = 1.0,
-    pinnedPositions = null  // Map<safeId, {x,y}> — from SVG import, takes absolute precedence
+    pinnedPositions = null,  // Map<safeId, {x,y}> — from SVG import, takes absolute precedence
+    canonicalBands = null    // Sorted array of populated bands from full in-memory dataset
   ) => {
     if (!nodes.length) return { nodes, genMap: [] };
 
-    // ── Compact generation mapping: skip empty generations ──
-    // Collect which generation bands actually have nodes
-    const populatedBands = new Set();
+    // ── Canonical generation band mapping ──
+    // Collect bands present in the currently visible nodes
+    const visibleBandSet = new Set();
     nodes.forEach((n) => {
-      const gen = n.generation || 0;
-      const type = n.type;
-      // Determine which band this node belongs to
-      if (type === 'compound' || type === 'reaction-in') {
-        populatedBands.add(gen);
-      } else if (type === 'ec' || type === 'reaction-out') {
-        populatedBands.add(Math.max(0, gen - 1));
-      } else {
-        populatedBands.add(gen);
-      }
+      const sc = computeSubColumn(n);
+      visibleBandSet.add(Math.floor(sc / 4));
     });
-    const sortedBands = [...populatedBands].sort((a, b) => a - b);
-    // Map original band → compact index
-    const bandToCompact = new Map();
-    sortedBands.forEach((band, idx) => { bandToCompact.set(band, idx); });
-    // genMap: array of { gen: originalGen, compactIdx } for label drawing
-    const genMap = sortedBands.map((band, idx) => ({ gen: band, idx }));
+    const sortedVisibleBands = [...visibleBandSet].sort((a, b) => a - b);
 
-    // Scale sub-column X positions by spacingScale, using compact band index
+    // Build canonical band universe from full in-memory data (plus any visible bands as safety net)
+    const allBandSet = new Set(Array.isArray(canonicalBands) ? canonicalBands : []);
+    sortedVisibleBands.forEach((band) => allBandSet.add(band));
+    const sortedAllBands = [...allBandSet].sort((a, b) => a - b);
+
+    // Map original band → canonical compact column index
+    const bandToCompact = new Map();
+    sortedAllBands.forEach((band, idx) => { bandToCompact.set(band, idx); });
+
+    // genMap: array of { gen: originalGen, idx: canonicalIdx } for visible column headers
+    const genMap = sortedVisibleBands.map((band) => ({
+      gen: band,
+      idx: bandToCompact.get(band),
+    }));
+
+    // Scale sub-column X positions by spacingScale, using canonical band index
     const scaledSubColToX = (subCol, compactBand) => {
       const slot = subCol % 4;
       const gap = SUB_COL_GAP * spacingScale;
@@ -385,12 +423,12 @@ export const processData = (data, currentGen, minVisibleGen = 0) => {
       return compactBand * (4 * gap + genGap) + slot * gap;
     };
 
-    // Assign targetX based on sub-column with compact band mapping
+    // Assign targetX based on sub-column with canonical band mapping
     nodes.forEach((n) => {
       const sc = computeSubColumn(n);
       const origBand = Math.floor(sc / 4);
       const compactBand = bandToCompact.get(origBand) ?? origBand;
-      n._subCol = compactBand * 4 + (sc % 4); // remap to compact sub-column
+      n._subCol = compactBand * 4 + (sc % 4);
       n.targetX = scaledSubColToX(sc, compactBand);
     });
 
@@ -415,101 +453,162 @@ export const processData = (data, currentGen, minVisibleGen = 0) => {
     // Helper: sanitize id for pinned position lookup (mirrors svgLayout.safeId)
     const _safeId = (s) => String(s).replace(/[^a-zA-Z0-9_-]/g, '_');
 
-    // Placement priority:
-    // 1. pinnedPositions (SVG import) → use BOTH x and y (absolute precedence)
-    // 2. positionCache with both x,y → fully sticky
-    // 3. positionCache with only y → X from column structure (gaps closing), Y sticky
-    // 4. Fresh → targetX + default Y
-    const placeNode = (node, defaultY) => {
+    const MIN_DIST = ROW_SPACING * spacingScale;
+    const _manualOrPinnedIds = new Set(); // SVG-imported or explicitly user-moved nodes
+    const _existingAutoIds = new Set();   // Auto-placed nodes keeping their current column & spacing
+    const occupiedYBySubCol = new Map();  // subCol -> array of occupied Y values from kept/pinned nodes
+
+    const recordOccupiedY = (subCol, y) => {
+      if (!occupiedYBySubCol.has(subCol)) occupiedYBySubCol.set(subCol, []);
+      occupiedYBySubCol.get(subCol).push(y);
+    };
+
+    const findFreeYInSubCol = (subCol, preferredY) => {
+      const occupied = occupiedYBySubCol.get(subCol);
+      const isFree = (y) => !occupied || occupied.every((oy) => Math.abs(y - oy) >= MIN_DIST - 0.5);
+      if (isFree(preferredY)) return preferredY;
+      for (let step = 1; step <= 500; step++) {
+        const up = centerY - step * MIN_DIST;
+        if (isFree(up)) return up;
+        const down = centerY + step * MIN_DIST;
+        if (isFree(down)) return down;
+      }
+      return preferredY;
+    };
+
+    // Pass 1: Place pinned, manually moved, and unchanged cached nodes first so
+    // newly appearing nodes can claim free Y slots around them without causing jitter.
+    const deferredPlacement = [];
+    const classifyAndPlace = (node, defaultY) => {
       const pinned = pinnedPositions?.get?.(_safeId(node.id));
       const cached = positionCache[node.id];
       if (pinned) {
         node.x = pinned.x;
         node.y = pinned.y;
-      } else if (cached) {
-        node.x = (cached.x !== undefined && !isNaN(cached.x)) ? cached.x : node.targetX;
+        _manualOrPinnedIds.add(node.id);
+        if (Math.abs(node.x - node.targetX) < MIN_DIST) recordOccupiedY(node._subCol, node.y);
+      } else if (
+        cached &&
+        cached.manual &&
+        cached.x !== undefined && !isNaN(cached.x) &&
+        cached.y !== undefined && !isNaN(cached.y)
+      ) {
+        node.x = cached.x;
+        node.y = cached.y;
+        _manualOrPinnedIds.add(node.id);
+        if (Math.abs(node.x - node.targetX) < MIN_DIST) recordOccupiedY(node._subCol, node.y);
+      } else if (
+        cached &&
+        cached.x !== undefined && !isNaN(cached.x) &&
+        (cached.subCol === undefined || cached.subCol === node._subCol) &&
+        (cached.spacingScale === undefined || cached.spacingScale === spacingScale)
+      ) {
+        // Same canonical sub-column and spacing — keep sticky position
+        node.x = cached.subCol === node._subCol ? node.targetX : cached.x;
         node.y = (cached.y !== undefined && !isNaN(cached.y)) ? cached.y : defaultY;
-      } else if (node.x === undefined || node.x === null || isNaN(node.x)) {
-        node.x = node.targetX;
-        node.y = defaultY;
+        _existingAutoIds.add(node.id);
+        recordOccupiedY(node._subCol, node.y);
+      } else {
+        deferredPlacement.push({ node, defaultY, cached });
       }
-      if (nodesLocked) { node.fx = node.x; node.fy = node.y; }
+      if (nodesLocked && node.x !== undefined && node.y !== undefined) {
+        node.fx = node.x;
+        node.fy = node.y;
+      }
     };
 
-    // ── Place backbone nodes at y = centerY ──
+    // ── Classify backbone nodes at y = centerY ──
     backbone.forEach((id) => {
       const node = nodes.find((n) => n.id === id);
       if (!node) return;
-      placeNode(node, centerY);
+      classifyAndPlace(node, centerY);
       node._isBackbone = true;
     });
 
-    // ── Place non-backbone nodes above/below the backbone ──
+    // ── Classify non-backbone nodes above/below the backbone ──
     Object.entries(nonBackboneBySubCol).forEach(([sc, arr]) => {
       const half = Math.ceil(arr.length / 2);
       arr.forEach((node, i) => {
         const defaultY = i < half
-          ? centerY - (i + 1) * ROW_SPACING
-          : centerY + (i - half + 1) * ROW_SPACING;
-        placeNode(node, defaultY);
+          ? centerY - (i + 1) * MIN_DIST
+          : centerY + (i - half + 1) * MIN_DIST;
+        classifyAndPlace(node, defaultY);
         node._isBackbone = false;
       });
     });
 
+    // Pass 2: Place fresh nodes and nodes whose canonical column or spacing changed
+    deferredPlacement.forEach(({ node, defaultY, cached }) => {
+      node.x = node.targetX;
+      if (cached && cached.y !== undefined && !isNaN(cached.y) && (cached.subCol === undefined || cached.subCol === node._subCol)) {
+        // Same sub-column, spacingScale changed — scale Y smoothly around centerY
+        const prevScale = (cached.spacingScale && cached.spacingScale > 0) ? cached.spacingScale : 1.0;
+        node.y = centerY + (cached.y - centerY) * (spacingScale / prevScale);
+      } else {
+        node.y = findFreeYInSubCol(node._subCol, defaultY);
+      }
+      recordOccupiedY(node._subCol, node.y);
+      if (nodesLocked) { node.fx = node.x; node.fy = node.y; }
+    });
+
     // ── Static collision resolution (replaces physics) ──
-    // Group by sub-column, sort by y, push apart any that are too close.
-    // Skip nodes that have imported (pinned) positions — they stay locked.
-    const _pinnedIds = new Set();
-    if (pinnedPositions) {
-      nodes.forEach(n => {
-        if (pinnedPositions.has?.(_safeId(n.id))) _pinnedIds.add(n.id);
-      });
-    }
-    const MIN_DIST = ROW_SPACING * spacingScale;
+    // Group non-manual/non-pinned nodes by sub-column, sort by y, and separate any too close.
     const byCol = {};
     nodes.forEach((n) => {
+      if (_manualOrPinnedIds.has(n.id)) return;
       const col = n._subCol;
       if (!byCol[col]) byCol[col] = [];
       byCol[col].push(n);
     });
-    // Multiple passes to propagate pushes
-    for (let pass = 0; pass < 4; pass++) {
-      Object.values(byCol).forEach((col) => {
+    // Convergent passes so tall columns (30+ nodes) never retain residual overlap
+    Object.values(byCol).forEach((col) => {
+      const maxPasses = Math.min(Math.max(col.length, 8), 32);
+      for (let pass = 0; pass < maxPasses; pass++) {
         col.sort((a, b) => a.y - b.y);
+        let moved = false;
         for (let i = 1; i < col.length; i++) {
           const gap = col[i].y - col[i - 1].y;
           if (gap < MIN_DIST) {
             const push = (MIN_DIST - gap) / 2;
-            // Don't move pinned nodes — push only the non-pinned side
-            const iPinned = _pinnedIds.has(col[i - 1].id);
-            const jPinned = _pinnedIds.has(col[i].id);
-            if (iPinned && jPinned) continue; // both pinned, skip
-            if (iPinned) { col[i].y += push * 2; }
-            else if (jPinned) { col[i - 1].y -= push * 2; }
-            else { col[i - 1].y -= push; col[i].y += push; }
+            const iAnchored = _existingAutoIds.has(col[i - 1].id);
+            const jAnchored = _existingAutoIds.has(col[i].id);
+            if (iAnchored && !jAnchored) {
+              col[i].y += push * 2;
+            } else if (jAnchored && !iAnchored) {
+              col[i - 1].y -= push * 2;
+            } else {
+              col[i - 1].y -= push;
+              col[i].y += push;
+            }
+            moved = true;
           }
         }
-      });
-    }
-    // Also do a global O(n²) pass for nodes across columns that are very close
-    const GLOBAL_MIN = 40;
-    for (let pass = 0; pass < 3; pass++) {
+        if (!moved) break;
+      }
+    });
+
+    // Global pass for any nodes across columns (or near manual/pinned nodes) that are too close
+    const GLOBAL_MIN = Math.min(40, SUB_COL_GAP * spacingScale * 0.8);
+    for (let pass = 0; pass < 4; pass++) {
+      let moved = false;
       for (let i = 0; i < nodes.length; i++) {
         for (let j = i + 1; j < nodes.length; j++) {
           const dx = nodes[j].x - nodes[i].x;
           const dy = nodes[j].y - nodes[i].y;
           const dist = Math.sqrt(dx * dx + dy * dy);
-          if (dist < GLOBAL_MIN && dist > 0) {
-            const push = (GLOBAL_MIN - dist) / 2;
-            const nx = dx / dist;
-            const ny = dy / dist;
-            const iPinned = _pinnedIds.has(nodes[i].id);
-            const jPinned = _pinnedIds.has(nodes[j].id);
+          if (dist < GLOBAL_MIN) {
+            const iPinned = _manualOrPinnedIds.has(nodes[i].id);
+            const jPinned = _manualOrPinnedIds.has(nodes[j].id);
             if (iPinned && jPinned) continue;
-            if (iPinned) {
+            const push = (GLOBAL_MIN - dist) / 2 + 0.5;
+            const nx = dist > 1e-6 ? dx / dist : 0;
+            const ny = dist > 1e-6 ? dy / dist : 1;
+            const iAnchored = _existingAutoIds.has(nodes[i].id);
+            const jAnchored = _existingAutoIds.has(nodes[j].id);
+            if (iPinned || (iAnchored && !jPinned && !jAnchored)) {
               nodes[j].x += nx * push * 2;
               nodes[j].y += ny * push * 2;
-            } else if (jPinned) {
+            } else if (jPinned || (jAnchored && !iPinned && !iAnchored)) {
               nodes[i].x -= nx * push * 2;
               nodes[i].y -= ny * push * 2;
             } else {
@@ -518,15 +617,23 @@ export const processData = (data, currentGen, minVisibleGen = 0) => {
               nodes[j].x += nx * push;
               nodes[j].y += ny * push;
             }
+            moved = true;
           }
         }
       }
+      if (!moved) break;
     }
 
     // Update position cache after collision resolution
     nodes.forEach((n) => {
       if (positionCache[n.id]) {
-        positionCache[n.id] = { x: n.x, y: n.y };
+        positionCache[n.id] = {
+          x: n.x,
+          y: n.y,
+          subCol: n._subCol,
+          spacingScale,
+          manual: Boolean(positionCache[n.id].manual),
+        };
       }
     });
 

@@ -35,8 +35,9 @@ const GenerationControls = ({
     return best;
   };
 
-  const lo = minVisibleGeneration !== undefined ? minVisibleGeneration : minGeneration;
+  const rawLo = minVisibleGeneration !== undefined ? minVisibleGeneration : minGeneration;
   const hi = currentGeneration;
+  const lo = Math.min(rawLo, hi);
   const loIdx = genToIdx(lo);
   const hiIdx = genToIdx(hi);
   const loPercent = lastIdx > 0 ? (loIdx / lastIdx) * 100 : 0;

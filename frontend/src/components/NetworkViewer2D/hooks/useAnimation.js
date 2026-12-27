@@ -16,15 +16,33 @@ const prevPopulated = (gens, cur) => {
   return null; // already at or before first
 };
 
-function useAnimation(currentGeneration, setCurrentGeneration, maxGeneration, minGeneration = 0, populatedGens = []) {
+// Helper: find first populated gen >= floor in sorted array
+const firstPopulatedAtOrAfter = (gens, floor) => {
+  for (let i = 0; i < gens.length; i++) {
+    if (gens[i] >= floor) return gens[i];
+  }
+  return gens.length > 0 ? gens[gens.length - 1] : floor;
+};
+
+function useAnimation(
+  currentGeneration,
+  setCurrentGeneration,
+  maxGeneration,
+  minGeneration = 0,
+  populatedGens = [],
+  minVisibleGeneration = minGeneration,
+  setMinVisibleGeneration = null
+) {
   const [isPlaying, setIsPlaying] = useState(false);
   const [transitionSpeed, setTransitionSpeed] = useState(2); // Default 2 seconds
   const playIntervalRef = useRef(null);
   const transitionInProgressRef = useRef(false);
   const transitionTimerRef = useRef(null); // track setTimeout for cleanup
-  // Keep a ref to populatedGens so the interval closure sees the latest value
+  // Keep refs so the interval closure sees the latest values
   const populatedGensRef = useRef(populatedGens);
   populatedGensRef.current = populatedGens;
+  const minVisibleRef = useRef(minVisibleGeneration);
+  minVisibleRef.current = minVisibleGeneration;
 
   // Handle animation playback
   useEffect(() => {
@@ -37,7 +55,8 @@ function useAnimation(currentGeneration, setCurrentGeneration, maxGeneration, mi
       // Set new interval based on transition speed
       playIntervalRef.current = setInterval(() => {
         setCurrentGeneration((prev) => {
-          const next = nextPopulated(populatedGensRef.current, prev);
+          const floor = Math.max(prev, minVisibleRef.current ?? minGeneration);
+          const next = nextPopulated(populatedGensRef.current, floor);
           // If no next populated gen, stop playing
           if (next === null) {
             setIsPlaying(false);
@@ -69,7 +88,7 @@ function useAnimation(currentGeneration, setCurrentGeneration, maxGeneration, mi
       }
       clearTimeout(transitionTimerRef.current);
     };
-  }, [isPlaying, maxGeneration, setCurrentGeneration, transitionSpeed]);
+  }, [isPlaying, maxGeneration, minGeneration, setCurrentGeneration, transitionSpeed]);
 
   const togglePlay = () => {
     if (isPlaying) {
@@ -77,13 +96,23 @@ function useAnimation(currentGeneration, setCurrentGeneration, maxGeneration, mi
       return;
     }
 
+    const firstGen = populatedGens.length > 0 ? populatedGens[0] : minGeneration;
+    const activeMin = minVisibleGeneration !== undefined ? minVisibleGeneration : minGeneration;
+
     // About to start playing
     if (currentGeneration >= maxGeneration) {
-      // Restart from first populated gen
-      setCurrentGeneration(populatedGens.length > 0 ? populatedGens[0] : minGeneration);
+      if (activeMin < maxGeneration) {
+        // Replay within the user's selected [minVisibleGeneration, maxGeneration] window
+        setCurrentGeneration(firstPopulatedAtOrAfter(populatedGens, activeMin));
+      } else {
+        // Both handles are stacked at maxGeneration — restart cleanly from the beginning
+        if (setMinVisibleGeneration) setMinVisibleGeneration(firstGen);
+        setCurrentGeneration(firstGen);
+      }
     } else {
-      // Immediate advance to next populated gen
-      const next = nextPopulated(populatedGens, currentGeneration);
+      // Immediate advance to next populated gen (never below activeMin)
+      const floor = Math.max(currentGeneration, activeMin);
+      const next = nextPopulated(populatedGens, floor);
       if (next !== null) setCurrentGeneration(next);
     }
 
